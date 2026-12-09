@@ -1,56 +1,45 @@
+/******************************************************************
+ delete-customer  (관리자 전용)
+******************************************************************/
+
 const { createClient } = require("@supabase/supabase-js");
-
-// Netlify 환경변수에서 Supabase 접속 정보 로드
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_ANON_KEY ||
-  process.env.SUPABASE_KEY;
-
-const supabase = createClient(supabaseUrl, supabaseKey);
+const auth = require("../../lib/auth");
 
 exports.handler = async (event) => {
-  // CORS 헤더 설정
-  const headers = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Content-Type": "application/json",
-  };
+  if (event.httpMethod === "OPTIONS") return auth.preflight(event);
+  if (event.httpMethod !== "POST") return auth.methodNotAllowed(event);
 
-  if (event.httpMethod === "OPTIONS") {
-    return { statusCode: 200, headers, body: "" };
-  }
-
-  if (event.httpMethod !== "POST") {
-    return {
-      statusCode: 405,
-      headers,
-      body: JSON.stringify({ error: "Method Not Allowed" }),
-    };
-  }
+  if (!auth.isAdmin(event)) return auth.unauthorized(event);
 
   try {
-    const { id } = JSON.parse(event.body || "{}");
+    const supabaseUrl = process.env.SUPABASE_URL;
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
-    if (!id) {
-      return {
-        statusCode: 400,
-        headers,
-        body: JSON.stringify({ error: "삭제할 고객 ID가 필요합니다." }),
-      };
+    if (!supabaseUrl || !supabaseKey) {
+      return auth.respond(event, 500, { error: "server_error" });
     }
 
-    // 1. 외래 키(Foreign Key) 제약조건 방지를 위해 해당 고객의 입금 내역 먼저 삭제
-    // (deposits 테이블에 serial 또는 customer_id 컬럼이 있을 수 있으므로 둘 다 처리)
+    const supabase = createClient(supabaseUrl, supabaseKey);
+    const body = auth.readJsonBody(event) || {};
+    const id = body.id;
+
+    if (!id) {
+      return auth.respond(event, 400, { error: "invalid_id" });
+    }
+
+    // 1. 외래 키 제약조건 방지를 위해 해당 고객의 입금 내역 먼저 삭제
     const { error: depositBySerialError } = await supabase
       .from("deposits")
       .delete()
       .eq("serial", id);
 
-    if (depositBySerialError && !depositBySerialError.message.includes("does not exist")) {
-      console.error("입금 내역(serial) 삭제 오류:", depositBySerialError);
-      throw new Error("고객의 입금 내역 삭제 중 오류가 발생했습니다: " + depositBySerialError.message);
+    if (
+      depositBySerialError &&
+      !depositBySerialError.message.includes("does not exist")
+    ) {
+      console.error("입금 내역(serial) 삭제 오류:", depositBySerialError.message);
+      return auth.respond(event, 500, { error: "delete_failed" });
     }
 
     const { error: depositByCustomerIdError } = await supabase
@@ -58,9 +47,15 @@ exports.handler = async (event) => {
       .delete()
       .eq("customer_id", id);
 
-    if (depositByCustomerIdError && !depositByCustomerIdError.message.includes("does not exist")) {
-      console.error("입금 내역(customer_id) 삭제 오류:", depositByCustomerIdError);
-      throw new Error("고객의 입금 내역 삭제 중 오류가 발생했습니다: " + depositByCustomerIdError.message);
+    if (
+      depositByCustomerIdError &&
+      !depositByCustomerIdError.message.includes("does not exist")
+    ) {
+      console.error(
+        "입금 내역(customer_id) 삭제 오류:",
+        depositByCustomerIdError.message
+      );
+      return auth.respond(event, 500, { error: "delete_failed" });
     }
 
     // 2. 고객 테이블에서 해당 고객 삭제 (customers 테이블의 기본 키는 serial 컬럼)
@@ -70,21 +65,13 @@ exports.handler = async (event) => {
       .eq("serial", id);
 
     if (customerError) {
-      console.error("고객 삭제 오류:", customerError);
-      throw new Error("고객 삭제 중 오류가 발생했습니다: " + customerError.message);
+      console.error("고객 삭제 오류:", customerError.message);
+      return auth.respond(event, 500, { error: "delete_failed" });
     }
 
-    return {
-      statusCode: 200,
-      headers,
-      body: JSON.stringify({ success: true, deletedId: id }),
-    };
+    return auth.respond(event, 200, { success: true, deletedId: id });
   } catch (err) {
-    console.error("delete-customer handler error:", err);
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: err.message || "서버 오류가 발생했습니다." }),
-    };
+    console.error("delete-customer error:", err.message);
+    return auth.respond(event, 500, { error: "server_error" });
   }
 };
