@@ -1,11 +1,21 @@
 /******************************************************************
  HANGTHONG SOMBOON GOLD SAVINGS SYSTEM
- Version 2.9.3
- Fix: Ensure ADMIN_PASSWORD login & add customer delete feature
+ Version 3.0.0
+ Security:
+  - 관리자 비밀번호는 브라우저 코드에 없다. 서버(Netlify Functions)가
+    환경변수 ADMIN_PASSWORD 로 검증하고 세션 토큰을 발급한다.
+  - 일반 고객은 본인 1건만 조회한다 (customer-login).
+  - 전체 고객 목록·관리 기능은 관리자 세션 토큰이 있어야 한다.
 ******************************************************************/
 
-const ADMIN_PASSWORD = "jimmy0309!";
+const ADMIN_TOKEN_KEY = "hangthong-admin-token";
+const ADMIN_SESSION_ERROR = {
+  ko: "관리자 로그인이 만료되었습니다. 다시 로그인해 주세요.",
+  th: "เซสชันผู้ดูแลระบบหมดอายุ กรุณาเข้าสู่ระบบอีกครั้ง"
+};
 
+let adminToken = "";
+let activeCustomer = null;
 let activeCustomerId = null;
 let passwordCustomerId = null;
 let cachedCustomers = [];
@@ -163,12 +173,79 @@ const getDepositId = deposit => {
 };
 
 /* ===========================================================
+   ADMIN SESSION
+=========================================================== */
+
+function getAdminToken() {
+  try {
+    return sessionStorage.getItem(ADMIN_TOKEN_KEY) || "";
+  } catch (e) {
+    return adminToken;
+  }
+}
+
+function setAdminToken(token) {
+  adminToken = token || "";
+  try {
+    if (adminToken) sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
+    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch (e) {
+    /* 저장이 막힌 브라우저에서는 메모리에만 보관한다 */
+  }
+}
+
+function adminHeaders() {
+  return {
+    "Content-Type": "application/json",
+    "x-admin-token": getAdminToken()
+  };
+}
+
+function showAdminSessionExpired() {
+  setAdminToken("");
+  cachedCustomers = [];
+  const errEl = document.getElementById("admin-login-error");
+  if (errEl) {
+    errEl.textContent =
+      ADMIN_SESSION_ERROR[language] || ADMIN_SESSION_ERROR.ko;
+  }
+  show("admin-login");
+}
+
+// 관리자 요청 공통 처리: 401 이면 세션 만료로 보고 로그인 화면으로 돌린다.
+async function adminFetch(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { ...adminHeaders(), ...(options.headers || {}) }
+  });
+  if (res.status === 401) {
+    showAdminSessionExpired();
+    throw new Error("admin_unauthorized");
+  }
+  return res;
+}
+
+// 관리자 비밀번호는 서버에서만 검증한다. 성공하면 새 세션 토큰을 저장한다.
+async function verifyAdminPassword(password) {
+  const res = await fetch("/.netlify/functions/admin-auth", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password })
+  });
+  if (!res.ok) return false;
+  const data = await res.json().catch(() => null);
+  if (!data || !data.token) return false;
+  setAdminToken(data.token);
+  return true;
+}
+
+/* ===========================================================
    SUPABASE API
 =========================================================== */
 
 async function fetchCustomersFromDB() {
   try {
-    const res = await fetch("/.netlify/functions/get-customers");
+    const res = await adminFetch("/.netlify/functions/get-customers");
     if (!res.ok) throw new Error("고객 조회 실패");
     cachedCustomers = await res.json();
     return cachedCustomers;
@@ -178,13 +255,23 @@ async function fetchCustomersFromDB() {
   }
 }
 
-async function saveCustomerToDB(customer) {
-  const res = await fetch("/.netlify/functions/save-customer", {
+// 일반 고객 로그인: 전화번호+비밀번호가 맞을 때 본인 1건만 받아온다.
+async function loginCustomer(phoneValue, passwordValue) {
+  const res = await fetch("/.netlify/functions/customer-login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ phone: phone(phoneValue), password: passwordValue })
+  });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+async function saveCustomerToDB(customer) {
+  const res = await adminFetch("/.netlify/functions/save-customer", {
+    method: "POST",
     body: JSON.stringify(customer)
   });
-  const result = await res.json();
+  const result = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(result.error || "고객 저장 실패");
   }
@@ -195,12 +282,11 @@ async function deleteCustomerFromDB(customerId) {
   if (!customerId || customerId === "undefined" || customerId === "null") {
     throw new Error("유효하지 않은 고객 ID입니다.");
   }
-  const res = await fetch("/.netlify/functions/delete-customer", {
+  const res = await adminFetch("/.netlify/functions/delete-customer", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: customerId })
   });
-  const result = await res.json();
+  const result = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(result.error || "고객 삭제 실패");
   }
@@ -208,12 +294,11 @@ async function deleteCustomerFromDB(customerId) {
 }
 
 async function saveDepositToDB(deposit) {
-  const res = await fetch("/.netlify/functions/save-deposit", {
+  const res = await adminFetch("/.netlify/functions/save-deposit", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(deposit)
   });
-  const result = await res.json();
+  const result = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(result.error || "입금 저장 실패");
   }
@@ -224,12 +309,11 @@ async function deleteDepositFromDB(depositId) {
   if (!depositId || depositId === "undefined" || depositId === "null") {
     throw new Error("유효하지 않은 입금 ID입니다.");
   }
-  const res = await fetch("/.netlify/functions/delete-deposit", {
+  const res = await adminFetch("/.netlify/functions/delete-deposit", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: depositId })
   });
-  const result = await res.json();
+  const result = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(result.error || "입금 삭제 실패");
   }
@@ -286,7 +370,7 @@ function setLanguage(next) {
     }
   });
 
-  if (activeCustomerId) {
+  if (activeCustomer) {
     renderCustomer();
   }
 }
@@ -313,11 +397,7 @@ function totals(customer) {
 }
 
 async function renderCustomer() {
-  await fetchCustomersFromDB();
-  
-  const customer = cachedCustomers.find(c =>
-    getCustomerId(c) === String(activeCustomerId)
-  );
+  const customer = activeCustomer;
 
   if (!customer) {
     show("customer-login");
@@ -467,6 +547,9 @@ function downloadDepositPDF(customerId) {
 async function renderAdmin() {
   console.log("관리자 데이터 렌더링 중...");
   const customers = await fetchCustomersFromDB();
+
+  // 세션이 만료되어 로그인 화면으로 돌아간 경우에는 대시보드를 그리지 않는다.
+  if (!getAdminToken()) return;
 
   const sorted = [...customers].sort((a, b) =>
     String(a.serial || "").localeCompare(String(b.serial || ""), "ko", { numeric: true })
@@ -668,49 +751,76 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // 고객 로그인 폼
+  // 고객 로그인 폼 (서버에서 본인 1건만 조회)
   document.getElementById("customer-login-form")?.addEventListener("submit", async e => {
     e.preventDefault();
     const phoneInput = document.getElementById("customer-phone");
     const passInput = document.getElementById("customer-password");
+    const errEl = document.getElementById("customer-login-error");
+    const submitBtn = e.target.querySelector('button[type="submit"]');
 
-    const customers = await fetchCustomersFromDB();
-    const found = customers.find(c =>
-      c.phone === phone(phoneInput?.value) &&
-      c.password === passInput?.value
-    );
+    if (errEl) errEl.textContent = "";
+    try {
+      if (submitBtn) submitBtn.disabled = true;
+      const found = await loginCustomer(phoneInput?.value, passInput?.value || "");
 
-    if (!found) {
-      const errEl = document.getElementById("customer-login-error");
+      if (!found) {
+        if (errEl) {
+          errEl.textContent = language === "th"
+            ? "กรุณาตรวจสอบหมายเลขโทรศัพท์หรือรหัสผ่าน"
+            : "전화번호 또는 비밀번호를 확인해주세요.";
+        }
+        return;
+      }
+
+      activeCustomer = found;
+      activeCustomerId = getCustomerId(found);
+      await renderCustomer();
+    } catch (err) {
+      console.error("customer login error:", err);
       if (errEl) {
         errEl.textContent = language === "th"
-          ? "กรุณาตรวจสอบหมายเลขโทรศัพท์หรือรหัสผ่าน"
-          : "전화번호 또는 비밀번호를 확인해주세요.";
+          ? "เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง"
+          : "조회 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.";
       }
-      return;
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
-
-    activeCustomerId = getCustomerId(found);
-    renderCustomer();
   });
 
-  // 관리자 로그인 폼 (ADMIN_PASSWORD 검증)
+  // 관리자 로그인 폼 (비밀번호는 서버에서 검증)
   document.getElementById("admin-login-form")?.addEventListener("submit", async e => {
     e.preventDefault();
     const passInput = document.getElementById("admin-password");
     const errEl = document.getElementById("admin-login-error");
-
-    if ((passInput?.value || "") !== ADMIN_PASSWORD) {
-      if (errEl) {
-        errEl.textContent = language === "th"
-          ? "รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง"
-          : "관리자 비밀번호가 올바르지 않습니다.";
-      }
-      return;
-    }
+    const submitBtn = e.target.querySelector('button[type="submit"]');
 
     if (errEl) errEl.textContent = "";
-    await renderAdmin();
+    try {
+      if (submitBtn) submitBtn.disabled = true;
+      const ok = await verifyAdminPassword(passInput?.value || "");
+
+      if (!ok) {
+        if (errEl) {
+          errEl.textContent = language === "th"
+            ? "รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง"
+            : "관리자 비밀번호가 올바르지 않습니다.";
+        }
+        return;
+      }
+
+      if (passInput) passInput.value = "";
+      await renderAdmin();
+    } catch (err) {
+      console.error("admin login error:", err);
+      if (errEl) {
+        errEl.textContent = language === "th"
+          ? "เข้าสู่ระบบไม่สำเร็จ กรุณาลองใหม่อีกครั้ง"
+          : "로그인 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.";
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 
   // 신규 고객 등록 폼
@@ -855,12 +965,13 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // 고객 비밀번호 확인 모달 폼
-  document.getElementById("password-confirm-form")?.addEventListener("submit", e => {
+  document.getElementById("password-confirm-form")?.addEventListener("submit", async e => {
     e.preventDefault();
     const passInput = document.getElementById("password-confirm-input");
     const errEl = document.getElementById("password-confirm-error");
 
-    if ((passInput?.value || "") !== ADMIN_PASSWORD) {
+    const ok = await verifyAdminPassword(passInput?.value || "");
+    if (!ok) {
       if (errEl) {
         errEl.textContent = language === "th"
           ? "รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง"
@@ -868,6 +979,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       return;
     }
+    if (passInput) passInput.value = "";
 
     const customer = cachedCustomers.find(c =>
       getCustomerId(c) === String(passwordCustomerId)
@@ -895,7 +1007,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const errEl = document.getElementById("delete-customer-error");
     const submitBtn = document.getElementById("confirm-delete-customer-btn");
 
-    if ((adminPw || "") !== ADMIN_PASSWORD) {
+    const passwordOk = await verifyAdminPassword(adminPw || "");
+    if (!passwordOk) {
       if (errEl) {
         errEl.textContent = language === "th"
           ? "รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง"
@@ -927,12 +1040,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // 로그아웃 버튼
   document.getElementById("customer-logout")?.addEventListener("click", () => {
+    activeCustomer = null;
     activeCustomerId = null;
     document.getElementById("customer-login-form")?.reset();
     show("customer-login");
   });
 
   document.getElementById("admin-logout")?.addEventListener("click", () => {
+    setAdminToken("");
+    cachedCustomers = [];
     document.getElementById("admin-login-form")?.reset();
     show("customer-login");
   });
@@ -943,5 +1059,9 @@ document.addEventListener("DOMContentLoaded", () => {
   if (depositDate) depositDate.value = today();
 
   setLanguage(language);
-  fetchCustomersFromDB();
+
+  // 남아 있는 관리자 세션이 있으면 관리자 화면을 복원한다 (만료 시 로그인 화면).
+  if (getAdminToken()) {
+    renderAdmin();
+  }
 });

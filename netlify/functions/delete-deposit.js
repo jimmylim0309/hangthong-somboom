@@ -1,70 +1,45 @@
-const { createClient } = require('@supabase/supabase-js');
+/******************************************************************
+ delete-deposit  (관리자 전용)
+******************************************************************/
 
-exports.handler = async (event, context) => {
-  const headers = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Content-Type': 'application/json'
-  };
+const { createClient } = require("@supabase/supabase-js");
+const auth = require("../../lib/auth");
 
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 200, headers, body: '' };
-  }
+exports.handler = async (event) => {
+  if (event.httpMethod === "OPTIONS") return auth.preflight(event);
+  if (event.httpMethod !== "POST") return auth.methodNotAllowed(event);
 
-  if (event.httpMethod !== 'POST') {
-    return {
-      statusCode: 405,
-      headers,
-      body: JSON.stringify({ error: 'Method Not Allowed' }),
-    };
-  }
+  if (!auth.isAdmin(event)) return auth.unauthorized(event);
 
   try {
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
     if (!supabaseUrl || !supabaseKey) {
-      return {
-        statusCode: 500,
-        headers,
-        body: JSON.stringify({ error: 'Supabase 환경 변수가 누락되었습니다.' }),
-      };
+      return auth.respond(event, 500, { error: "server_error" });
     }
 
     const supabase = createClient(supabaseUrl, supabaseKey);
-    const body = JSON.parse(event.body || '{}');
+    const body = auth.readJsonBody(event) || {};
 
     if (!body.id) {
-      return {
-        statusCode: 400,
-        headers,
-        body: JSON.stringify({ error: '삭제할 입금 ID가 누락되었습니다.' }),
-      };
+      return auth.respond(event, 400, { error: "invalid_id" });
     }
 
-    const { data, error } = await supabase
-      .from('deposits')
+    const { error } = await supabase
+      .from("deposits")
       .delete()
-      .eq('id', body.id);
+      .eq("id", body.id);
 
     if (error) {
-      return {
-        statusCode: 400,
-        headers,
-        body: JSON.stringify({ error: error.message }),
-      };
+      console.error("delete-deposit error:", error.message);
+      return auth.respond(event, 400, { error: "delete_failed" });
     }
 
-    return {
-      statusCode: 200,
-      headers,
-      body: JSON.stringify({ message: '삭제 완료' }),
-    };
+    return auth.respond(event, 200, { success: true });
   } catch (err) {
-    return {
-      statusCode: 500,
-      headers,
-      body: JSON.stringify({ error: err.message }),
-    };
+    console.error("delete-deposit error:", err.message);
+    return auth.respond(event, 500, { error: "server_error" });
   }
 };
